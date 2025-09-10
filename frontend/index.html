@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>CF Chat MVP</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; max-width: 800px; margin: 24px auto; padding: 0 12px; }
+    .row { display:flex; gap:8px; margin:8px 0; flex-wrap: wrap; }
+    input,textarea,button { padding:8px; font-size:14px; }
+    input[type=text], textarea { flex: 1; min-width: 220px; }
+    #log .msg { border:1px solid #ddd; border-radius:8px; padding:8px; margin:6px 0; }
+    #log .me { background:#f5faff; }
+    .meta { font-size:12px; color:#666; }
+    .pill { padding:2px 6px; border:1px solid #aaa; border-radius:999px; font-size:12px; }
+    .recall { color:#b00; }
+    .toolbar { display:flex; gap:8px; align-items:center; }
+  </style>
+</head>
+<body>
+  <h1>Cloudflare Chat MVP（纯前端 + 轮询）</h1>
+  <p>填 API 地址（你的 Worker 域名）、Token（示例 token_alice/token_bob/token_admin）、对方用户ID（如 u_bob），点击开始。</p>
+
+  <div class="row">
+    <input id="api" type="text" placeholder="API 根地址，例如 https://xxx.workers.dev">
+    <input id="token" type="text" placeholder="Bearer Token">
+    <input id="peer" type="text" placeholder="对方用户ID (如 u_bob)">
+    <button id="btnChat">创建/打开会话</button>
+  </div>
+
+  <div id="chatArea" style="display:none;">
+    <div class="toolbar">
+      <span>Chat ID: <code id="chatId"></code></span>
+      <span id="role"></span>
+      <button id="btnRefresh">立即刷新</button>
+    </div>
+
+    <div id="log"></div>
+
+    <div class="row">
+      <textarea id="text" placeholder="输入要发送的消息..." rows="3"></textarea>
+      <button id="btnSend">发送</button>
+    </div>
+
+    <div class="row">
+      <input id="editId" type="text" placeholder="要修改的 message_id">
+      <input id="editReason" type="text" placeholder="修改原因（可选）">
+      <button id="btnEdit">修改</button>
+    </div>
+
+    <div class="row">
+      <input id="delId" type="text" placeholder="要撤回的 message_id">
+      <input id="delReason" type="text" placeholder="撤回原因（可选）">
+      <button id="btnDel">撤回</button>
+    </div>
+
+    <div class="row" id="adminTools" style="display:none;">
+      <input id="adminMid" type="text" placeholder="(Admin) message_id">
+      <button id="btnRevs">(Admin) 查看修订</button>
+      <button id="btnAudit">(Admin) 会话审计</button>
+    </div>
+
+    <pre id="adminOut"></pre>
+  </div>
+
+<script>
+let API_BASE = "";
+let token = "";
+let chatId = "";
+let pollTimer = null;
+
+const $ = (id)=>document.getElementById(id);
+const headers = ()=>({ 'content-type': 'application/json', 'authorization': 'Bearer ' + token });
+
+function render(messages) {
+  const box = $("log");
+  box.innerHTML = "";
+  (messages || []).forEach(m => {
+    const div = document.createElement("div");
+    div.className = "msg";
+    const content = (m.is_deleted ? "<span class='recall pill'>已撤回</span>" : (m.content_latest || ""));
+    div.innerHTML = `
+      <div>${content ? content.replace(/</g,"&lt;") : ""}</div>
+      <div class="meta">id=${m.id} · sender=${m.sender_id} · ${m.created_at}${m.updated_at && m.updated_at !== m.created_at ? " · updated" : ""}</div>
+    `;
+    box.appendChild(div);
+  });
+}
+
+async function call(path, method="GET", body) {
+  const res = await fetch(API_BASE + path, { method, headers: headers(), body: body ? JSON.stringify(body) : undefined });
+  if (!res.ok) throw new Error("HTTP " + res.status + ": " + await res.text());
+  return await res.json();
+}
+
+async function openChat() {
+  API_BASE = $("api").value.trim().replace(/\/$/, "");
+  token = $("token").value.trim();
+  const peer = $("peer").value.trim();
+  if (!API_BASE || !token || !peer) { alert("请填 API、Token、对方用户ID"); return; }
+  const r = await call("/chats","POST",{ peer_user_id: peer });
+  chatId = r.chat_id;
+  $("chatArea").style.display = "block";
+  $("chatId").textContent = chatId;
+  $("adminTools").style.display = token.includes("admin") ? "flex" : "none";
+  startPolling();
+}
+
+async function refresh() {
+  if (!chatId) return;
+  const r = await call(`/chats/${chatId}/messages`,"GET");
+  render(r.messages);
+}
+
+function startPolling() {
+  clearInterval(pollTimer);
+  refresh();
+  pollTimer = setInterval(refresh, 3000);
+}
+
+async function sendMsg() {
+  const t = $("text").value.trim();
+  if (!t) return;
+  await call(`/chats/${chatId}/messages`, "POST", { content: t });
+  $("text").value = "";
+  refresh();
+}
+
+async function editMsg() {
+  const id = $("editId").value.trim();
+  const reason = $("editReason").value.trim();
+  const t = prompt("新内容：");
+  if (!id || !t) return;
+  await call(`/messages/${id}`, "PATCH", { content: t, reason });
+  refresh();
+}
+
+async function delMsg() {
+  const id = $("delId").value.trim();
+  const reason = $("delReason").value.trim();
+  if (!id) return;
+  await fetch(API_BASE + `/messages/${id}`, { method:"DELETE", headers: headers(), body: JSON.stringify({ reason }) });
+  refresh();
+}
+
+async function adminRevs() {
+  const id = $("adminMid").value.trim();
+  if (!id) return;
+  const r = await call(`/admin/messages/${id}/revisions`,"GET");
+  $("adminOut").textContent = JSON.stringify(r, null, 2);
+}
+
+async function adminAudit() {
+  const r = await call(`/admin/chats/${chatId}/audit`,"GET");
+  $("adminOut").textContent = JSON.stringify(r, null, 2);
+}
+
+$("btnChat").onclick = openChat;
+$("btnRefresh").onclick = refresh;
+$("btnSend").onclick = sendMsg;
+$("btnEdit").onclick = editMsg;
+$("btnDel").onclick = delMsg;
+$("btnRevs").onclick = adminRevs;
+$("btnAudit").onclick = adminAudit;
+</script>
+</body>
+</html>
